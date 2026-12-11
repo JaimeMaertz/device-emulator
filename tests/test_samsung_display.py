@@ -15,7 +15,7 @@ from emulator.profiles.samsung_display import checksum
 
 try:  # the samsung-mdc library (pip install samsung-mdc): checks 22-25 run when it's installed
     from samsung_mdc import MDC
-    from samsung_mdc.exceptions import NAKError, MDCTLSRequired, MDCError
+    from samsung_mdc.exceptions import NAKError, MDCTLSRequired, MDCTLSAuthFailed, MDCError
 except ImportError:
     MDC = None
 
@@ -213,6 +213,31 @@ else:
             return False
         check('25 Secured Protocol: the TLS greeting, which samsung-mdc reports as MDCTLSRequired',
               run(with_mdc(port, plain)))
+
+        dev.set_option('pin', '1234')
+        dev.set_option('pin_tries', 2)
+
+        async def power_read(mdc):
+            return await mdc.power(0)
+        try:
+            got = run(with_mdc(port, power_read, pin='1234'))
+        except Exception as e:
+            got = e
+        check('25b Secured Protocol with the right PIN: TLS, MDCAUTH<<PASS>>, then MDC inside TLS (power read)',
+              not isinstance(got, Exception))
+
+        def auth_code(pin):
+            try:
+                run(with_mdc(port, power_read, pin=pin))
+            except MDCTLSAuthFailed as e:
+                return e.code
+            except Exception as e:
+                return repr(e)
+            return 'passed'
+        check('25c a wrong PIN: MDCAUTH<<FAIL:0001>>, which samsung-mdc reports as code 1', auth_code('9999') == 1)
+        codes = [auth_code('9999'), auth_code('1234')]
+        check('25d after the allowed wrong PINs, even the right PIN gets FAIL:0002 (blocked)', codes == [1, 2])
+        dev.state['pin_failures'] = 0
         dev.set_option('secured', False)
 
         dev.set_option('reconnect', 4)   # longer than Windows takes to report a refused connect (~2 s)

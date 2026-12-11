@@ -264,9 +264,12 @@ bridged: put the device that sits behind an insertion port on that port number o
 processor sees. The catalog modules don't list the 86 4K IPCP Q SA; give them `Model='DTP CrossPoint 86 4K IPCP SA'`.
 
 **Samsung MDC.** After a power-on over LAN the display drops the connection and refuses for 10 s, as the MDC spec says
-the real one does; set *Reconnect after LAN power on* to 0 to keep the connection. *Secured Protocol* reproduces newer
-firmware's TLS greeting (`MDCSTART<<TLS>>`), which older control modules can't handle, the same as a real display left
-with Secured Protocol on.
+the real one does; set *Reconnect after LAN power on* to 0 to keep the connection. *Secured Protocol* runs newer
+firmware's secured session: the `MDCSTART<<TLS>>` greeting, TLS on the same socket (a self-signed test certificate,
+`emulator/profiles/samsung_mdc_tls_test.pem`, for testing only), the 4-digit PIN (the *PIN* option), then MDC inside
+TLS. A wrong PIN gets `MDCAUTH<<FAIL:0001>>` and the connection closes; after *Wrong PINs before blocked* tries every
+PIN gets `FAIL:0002` until the emulator restarts (both guesses, to confirm on a real unit). A client that doesn't start
+TLS, such as an older control module, never gets a reply, the same as a real display left with Secured Protocol on.
 
 **SSH.** The host key is generated once per run, so a client that remembers host keys (PuTTY) warns about a new key
 each time. Extron processors don't check it.

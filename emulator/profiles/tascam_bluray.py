@@ -16,11 +16,14 @@ Fidelity:
   "nack".
 - From the comm sheet: the codes, Power On by serial only (the LAN port is closed while off),
   0.3 s between commands.
-- Best guesses (no Tascam protocol manual on disk): commands while off answer "nack" except
-  Power On; a command sooner than 0.3 s after the last is ignored with no answer (the option
-  turns that off); Previous Chapter restarts the chapter unless it is in its first 3 s;
-  transport commands do nothing without a disc but still answer "ack"; the player never sends
-  anything unprompted. The module never reads a reply, so none of this changes what it does.
+- Best guesses: commands while off answer "nack" except Power On; a command sooner than 0.3 s
+  after the last is ignored with no answer (the option turns that off); Previous Chapter restarts
+  the chapter unless it is in its first 3 s; transport commands do nothing without a disc but
+  still answer "ack".
+- Not emulated: the real player also sends status unprompted, e.g. "!7MSTTO" / "!7MSTTC" /
+  "!7MSTNC" as its tray opens, closes and finds no disc, each sent twice or more when nothing
+  acks it (seen on real players; TASCAM's RS-232C/Ethernet protocol specification, § 4.4.3).
+  The catalog module never reads a reply, so it doesn't change what the module does.
 """
 import time
 

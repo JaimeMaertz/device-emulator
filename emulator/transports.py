@@ -96,6 +96,32 @@ class TcpTransport:
         link.close = lambda: self._close(conn)
         self.clients[link] = conn
         self.device.link_opened(link)
+        # A profile that upgrades the connection to TLS in band (Samsung MDC's Secured Protocol) returns its
+        # plaintext greeting and an SSL context from tls_upgrade(link). The greeting goes out here, before the
+        # handshake, so it can't race the sender thread; a client that doesn't then start TLS fails the
+        # handshake and is closed.
+        upgrade = getattr(self.device, 'tls_upgrade', None)
+        wanted = upgrade(link) if upgrade else None
+        if wanted:
+            greeting, ctx = wanted
+            try:
+                conn.sendall(greeting)
+                self.device.log('push', greeting, link)
+                tls = ctx.wrap_socket(conn, server_side=True)
+            except OSError as e:   # ssl.SSLError is an OSError
+                self.device.log('info', 'TLS handshake failed: {}'.format(e), link)
+                self.clients.pop(link, None)
+                self.device.link_closed(link)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            self.device.log('info', 'TLS established ({})'.format(tls.version()), link)
+            link.send = tls.sendall
+            link.close = lambda: self._close(tls)
+            self.clients[link] = tls
+            conn = tls
         self._serve(link, conn)
 
     def _serve(self, link, conn, stream=None):

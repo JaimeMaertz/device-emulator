@@ -24,10 +24,16 @@ Fidelity:
   re-connect a socket connection after 10 sec". The samsung-mdc example closes and waits 15 s at
   the same point. Here the connection drops after the ACK and the port refuses for the
   "Reconnect after LAN power on" time.
-- From samsung-mdc: "Secured Protocol" firmware greets every LAN connection with
-  "MDCSTART<<TLS>>" and wants TLS plus a PIN. The catalog module can't do that, so with the option
-  on it never gets a reply, which is how a display with Secured Protocol left on behaves in the
-  field. The TLS session itself isn't emulated.
+- From samsung-mdc (samsung_mdc/connection.py): "Secured Protocol"
+  firmware greets every LAN connection with "MDCSTART<<TLS>>" in plain text; the client then starts
+  TLS on the same socket (no certificate check), sends the 4-digit PIN as ASCII, and gets
+  "MDCAUTH<<PASS>>" or "MDCAUTH<<FAIL:XXXX>>" (0001 wrong PIN, 0002 blocked); MDC frames follow
+  inside TLS. With the option on, all of that is emulated with a self-signed test certificate
+  (samsung_mdc_tls_test.pem, test only). A client that doesn't start TLS after the greeting (the
+  catalog module, plain MDC) fails the handshake and is closed, so it never gets a reply, as in the
+  field. Guessed, to confirm on a real unit: how many wrong PINs block the display (an option), that
+  it closes the connection after a FAIL, that a block lasts until the display restarts, and the
+  TLS versions it offers (here what Python's default server context allows).
 - Best guesses, to confirm on a real unit:
   * While off, status, identity reads, power, locks and network standby answer; everything else
     gets a NAK with error code 01 (or, with the option, no reply). The spec gives no error codes.
@@ -36,10 +42,15 @@ Fidelity:
   * Reboot takes the "Reboot time" with the LAN port closed, then comes back On.
   * Model code 00 in the model number reply (the spec's code list stops before these models).
 """
-from ..core import Device, Button, Choice, Level, Readout, Toggle, NumberOption, FlagOption, ChoiceOption
+import os
+import ssl
+
+from ..core import Device, Button, Choice, Level, Readout, Toggle, NumberOption, FlagOption, ChoiceOption, TextOption
 
 HEADER, REPLY, ACK, NAK, BROADCAST = 0xAA, 0xFF, 0x41, 0x4E, 0xFE
 TLS_GREETING = b'MDCSTART<<TLS>>'
+AUTH_PASS = b'MDCAUTH<<PASS>>'
+TLS_CERT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'samsung_mdc_tls_test.pem')
 
 # Input codes a set accepts, per model (the Extron module's lists, which match the spec's names)
 QB_INPUTS = {0x18: 'DVI', 0x20: 'MagicInfo', 0x21: 'HDMI 1', 0x23: 'HDMI 2', 0x60: 'MagicInfo S',
@@ -87,7 +98,9 @@ class SamsungDisplay(Device):
         ChoiceOption('off_reply', 'While off, other commands get', ['NAK', 'no reply'], 'NAK'),
         NumberOption('reconnect', 'Reconnect after LAN power on (s, 0 = keep connection)', 10, 0, 120),
         NumberOption('reboot_seconds', 'Reboot time (s)', 10, 0, 300),
-        FlagOption('secured', 'Secured Protocol (TLS greeting on LAN)', False),
+        FlagOption('secured', 'Secured Protocol (TLS + PIN on LAN)', False),
+        TextOption('pin', 'Secured Protocol PIN (4 digits)', '0000'),
+        NumberOption('pin_tries', 'Wrong PINs before blocked (guess)', 5, 1, 20),
     ]
     notes = __doc__
 
@@ -98,7 +111,7 @@ class SamsungDisplay(Device):
                           contrast=50, brightness=50, signal=True, pc_signal=False, panel_off=False,
                           network_standby=True, safety_lock=False, panel_lock=False,
                           all_keys_lock=False, video_wall=False, wall_mode='Full', wall_div=0,
-                          wall_sno=1, lan_reset=False)
+                          wall_sno=1, lan_reset=False, pin_failures=0)
 
     def controls(self):
         return [
@@ -189,9 +202,34 @@ class SamsungDisplay(Device):
     # ----- protocol
     def connected(self, link):
         if link.kind == 'tcp' and self.opts['secured']:
-            link.state['secured'] = True
-            return TLS_GREETING
+            link.state['secured'] = 'tls'   # the greeting goes out from tls_upgrade, before the handshake
         return None
+
+    def tls_upgrade(self, link):
+        """Secured Protocol: the plaintext greeting and the server context the TCP transport upgrades with."""
+        if link.state.get('secured') != 'tls':
+            return None
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(TLS_CERT)
+        link.state['secured'] = 'pin'
+        return TLS_GREETING, ctx
+
+    def check_pin(self, pin, link):
+        """The 4 PIN bytes sent inside TLS: PASS opens MDC on this connection, FAIL closes it."""
+        failures = self.state.get('pin_failures', 0)
+        if failures >= self.opts['pin_tries']:
+            self.log('info', 'PIN refused: blocked after {} wrong PINs'.format(failures))
+            self.hang_up(link)
+            return b'MDCAUTH<<FAIL:0002>>'
+        if pin == str(self.opts['pin']).rjust(4, '0').encode():
+            link.state['secured'] = None
+            self.state['pin_failures'] = 0
+            self.log('info', 'PIN accepted')
+            return AUTH_PASS
+        self.state['pin_failures'] = failures + 1
+        self.log('info', 'wrong PIN ({} of {})'.format(failures + 1, self.opts['pin_tries']))
+        self.hang_up(link)
+        return b'MDCAUTH<<FAIL:0001>>'
 
     def frames(self, buffer):
         """Complete frames, including ones with a bad checksum. Bytes before a header are junk."""
@@ -215,6 +253,31 @@ class SamsungDisplay(Device):
     def reply(self, display_id, ack, cmd, data=b''):
         body = bytes([REPLY, display_id, 2 + len(data), ACK if ack else NAK, cmd]) + bytes(data)
         return bytes([HEADER]) + body + bytes([checksum(body)])
+
+    def receive(self, link, data):
+        # Inside a Secured Protocol session the first 4 bytes are the PIN, not an MDC frame.
+        if link.state.get('secured') == 'pin':
+            link.buffer += data
+            if len(link.buffer) < 4:
+                return
+            pin, rest = link.buffer[:4], link.buffer[4:]
+            link.buffer = b''
+            self.log('rx', b'PIN ****', link)
+            with self.lock:
+                link.handling = True
+                try:
+                    reply = self.check_pin(pin, link)
+                finally:
+                    link.handling = False
+            self._send(link, reply, 'tx')
+            if getattr(link, 'hang_up_after_reply', False):
+                link.hang_up_after_reply = False
+                self._out.put((link, None, 'close'))
+                return
+            if rest:
+                super().receive(link, rest)
+            return
+        super().receive(link, data)
 
     def handle(self, frame, link):
         cmd, display_id, data = frame[1], frame[2], frame[4:-1]
